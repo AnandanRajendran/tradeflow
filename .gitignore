@@ -1,0 +1,17 @@
+# Python environment and generated files
+.venv/
+__pycache__/
+*.py[cod]
+.DS_Store
+
+# Local configuration
+.env
+.env.*
+!.env.example
+
+# Local database and transaction files
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+*.sqlite3-*
