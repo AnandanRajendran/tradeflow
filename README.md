@@ -1,0 +1,140 @@
+# Coinbase market data pipeline
+
+A real-time trade pipeline built with Python, Apache Kafka, SQLite, and Streamlit. It ingests public Coinbase trades, stores unique trades, and displays event-time volume, trade freshness, and consumer lag.
+
+```mermaid
+flowchart LR
+    Coinbase[Coinbase WebSocket] --> Producer[Python producer]
+    Producer --> Kafka[Kafka topic]
+    Kafka --> Consumer[Storage consumer]
+    Consumer --> SQLite[(SQLite)]
+    SQLite --> Dashboard[Streamlit dashboard]
+    Kafka -->|Group offsets and log ends| Dashboard
+```
+
+## Run locally
+
+Prerequisites are Python 3.14 and Docker with Docker Compose v2 supporting `up --wait`. Kafka is pinned to the existing project's tested image, `apache/kafka:4.0.0`. The broker runs in Docker and the Python applications run on the host.
+
+From the repository directory on macOS or Linux, create the environment and install the pinned dependencies.
+
+```bash
+python3.14 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+cp .env.example .env
+```
+
+The example configuration selects the Compose broker at `localhost:19092`. Start it and create the trade topic.
+
+```bash
+docker compose up -d --wait broker
+docker compose run --rm init-topic
+```
+
+Open three terminals in the repository directory. Activate `.venv` in each terminal, then run one application per terminal in this order.
+
+```bash
+# Terminal 1 creates the SQLite table and starts storing trades.
+python trade_consumer.py
+```
+
+```bash
+# Terminal 2 starts the live feed.
+python coinbase_feed.py
+```
+
+```bash
+# Terminal 3 starts the dashboard.
+python -m streamlit run dashboard.py
+```
+
+Open the local URL printed by Streamlit, typically `http://localhost:8501`. The dashboard refreshes every two seconds. To print minute volumes in the terminal, run `python trade_metrics.py`.
+
+### Continue using an existing broker
+
+The original `kafka-trades` container uses port `9092`. With no `.env` file, Python defaults to `localhost:9092`. To explicitly select it, set `KAFKA_BOOTSTRAP_SERVERS=localhost:9092` in `.env`.
+
+The Compose broker has its own topic logs and group offsets in a named volume. Selecting port `19092` starts a separate Kafka history. Historical trades already in `trades.db` remain in the dashboard, and repeated trades are deduplicated. Earlier Kafka records and consumer positions belong to the original broker. The initialization command creates the configured topic on the Compose broker.
+
+### Configuration
+
+All Python components load `.env` from the repository directory through `config.py`. Exported environment variables take precedence. Restart Python processes after changing configuration. Compose reads its variables from the same `.env` file.
+
+| Variable | Python default | Purpose |
+| --- | --- | --- |
+| `KAFKA_BOOTSTRAP_SERVERS` | `localhost:9092` | Broker addresses reachable from the host |
+| `KAFKA_PORT` | Compose uses `19092` | Host port exposed by the Compose broker |
+| `KAFKA_TOPIC` | `coinbase.trades` | Trade topic used by all components |
+| `KAFKA_STORAGE_GROUP` | `trades-storage` | Storage consumer group monitored by the dashboard |
+| `COINBASE_PRODUCT_ID` | `BTC-USD` | Coinbase market to ingest and display |
+| `COINBASE_WS_URL` | Coinbase public Advanced Trade WebSocket | Live feed endpoint |
+| `SQLITE_PATH` | `trades.db` | Database path, relative to the repository or absolute |
+
+When using Compose, keep `KAFKA_BOOTSTRAP_SERVERS` aligned with `KAFKA_PORT`. A custom database directory must already exist. The consumer must initialize a new database before the dashboard starts. Local `.env` and database files are excluded from Git.
+
+## Data and processing
+
+The producer publishes one JSON record per trade, keyed by `product_id`. The consumer uses `(product_id, trade_id)` as the database primary key and commits its SQLite transaction before committing its Kafka offset. A crash between those commits can replay the record, and the unique constraint makes that repeated insert safe.
+
+Trade prices and sizes are stored as text to preserve their decimal representation. Minute volume uses Python `Decimal` and the trade's UTC event timestamp. Conversion to floating point occurs when preparing chart values. The chart displays the latest 20 minutes containing captured trades. Collection gaps can occur between points.
+
+Consumer lag is the sum of log-end offset minus committed offset across the topic's partitions. Trade age measures time since the latest stored trade occurred. A disconnected producer can leave lag at zero while trade age increases. A Kafka monitoring failure displays an unavailable lag value.
+
+## Recovery checks
+
+### Consumer pause
+
+Keep the producer and dashboard running. Stop the storage consumer with Ctrl+C for 30 seconds. The dashboard's stored trade count should pause and consumer lag should increase. Restart the consumer and verify that it catches up, lag reaches zero, and delayed trades update their original minute buckets.
+
+For the Compose broker, inspect the group from the terminal.
+
+```bash
+docker compose exec broker /opt/kafka/bin/kafka-consumer-groups.sh \
+  --bootstrap-server broker:29092 --describe --group trades-storage
+```
+
+Use the group configured in `.env` if you changed its name.
+
+### Duplicate replay
+
+Stop the producer and consumer and record the database row count. Temporarily set `KAFKA_STORAGE_GROUP` to a previously unused name and start the consumer. Let it replay the retained records, then stop it. If the database already contained all those trades, its row count should stay the same. Restore the original group before continuing.
+
+```bash
+sqlite3 trades.db "SELECT COUNT(*) FROM trades;"
+```
+
+Use your configured database path if different.
+
+### Broker persistence
+
+Stop the Python applications before testing broker recreation. Record the topic's log-end offsets, remove the Compose containers, restart the broker, and compare offsets.
+
+```bash
+docker compose exec broker /opt/kafka/bin/kafka-get-offsets.sh \
+  --bootstrap-server broker:29092 --topic coinbase.trades --time -1
+docker compose down
+docker compose up -d --wait broker
+docker compose exec broker /opt/kafka/bin/kafka-get-offsets.sh \
+  --bootstrap-server broker:29092 --topic coinbase.trades --time -1
+```
+
+Use your configured topic if different. Ordinary `docker compose down` preserves the named data volume. Adding `--volumes` deletes it. The seven-day record retention policy still applies during normal operation, and inactive group offsets can expire independently.
+
+## Current reliability limits
+
+- Coinbase disconnects may leave gaps. Automatic reconnection resumes ingestion, and backfill is pending.
+- Delivery failures are logged. Durable recovery of failed producer records is pending.
+- The consumer commits each trade individually, and the dashboard scans stored trades on refresh. Throughput optimization and measured benchmarks are pending.
+- The Compose setup uses one broker and one replica, with local plaintext listeners. Its named volume supports container recreation. Host or volume loss requires backups or additional replicas.
+- SQLite provides local persistent storage. PostgreSQL, migrations, OHLCV processing, automated failure checks, and CI are planned milestones.
+
+## Dependencies
+
+`requirements.txt` pins the resolved working Python environment, including transitive dependencies. This baseline targets Python 3.14. Package wheels remain platform-dependent, so validate installation on the deployment platform.
+
+## References
+
+- [Coinbase Advanced Trade WebSocket](https://docs.cdp.coinbase.com/coinbase-app/advanced-trade-apis/websocket/websocket-overview)
+- [Confluent Python client](https://docs.confluent.io/kafka-clients/python/current/overview.html)
+- [Apache Kafka Docker examples](https://github.com/apache/kafka/tree/4.0.0/docker/examples)

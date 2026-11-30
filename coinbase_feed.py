@@ -4,15 +4,17 @@ from websockets.exceptions import ConnectionClosed
 from websockets.sync.client import connect
 from confluent_kafka import Producer
 
-url = "wss://advanced-trade-ws.coinbase.com"
+from config import COINBASE_WS_URL, KAFKA_BOOTSTRAP_SERVERS, KAFKA_TOPIC, PRODUCT_ID
+
+url = COINBASE_WS_URL
 subscription = {
     "type": "subscribe",
     "channel": "market_trades",
-    "product_ids": ["BTC-USD"],
+    "product_ids": [PRODUCT_ID],
 }
 
 producer = Producer({
-    "bootstrap.servers": "localhost:9092",
+    "bootstrap.servers": KAFKA_BOOTSTRAP_SERVERS,
     "broker.address.family":"v4",
     "delivery.timeout.ms": 15000,
 })
@@ -48,7 +50,7 @@ try:
                         for event in message["events"]:
                             for trade in event["trades"]:
                                 producer.produce(
-                                    topic="coinbase.trades",
+                                    topic=KAFKA_TOPIC,
                                     key=trade["product_id"],
                                     value=json.dumps(trade),
                                     on_delivery=delivery_report,

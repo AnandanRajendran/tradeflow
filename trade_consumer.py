@@ -2,7 +2,9 @@ import json
 import sqlite3
 from confluent_kafka import Consumer, KafkaException
 
-database = sqlite3.connect("trades.db")
+from config import DATABASE_PATH, KAFKA_BOOTSTRAP_SERVERS, KAFKA_TOPIC, STORAGE_GROUP
+
+database = sqlite3.connect(DATABASE_PATH)
 
 database.execute("""
     CREATE TABLE IF NOT EXISTS trades (
@@ -18,9 +20,9 @@ database.execute("""
 database.commit()
 
 consumer = Consumer({
-    "bootstrap.servers": "localhost:9092",
+    "bootstrap.servers": KAFKA_BOOTSTRAP_SERVERS,
     "broker.address.family":"v4",
-    "group.id": "trades-storage",
+    "group.id": STORAGE_GROUP,
     "auto.offset.reset": "earliest",
     "enable.auto.commit": False,
 })
@@ -28,7 +30,7 @@ consumer = Consumer({
 
 
 try:
-    consumer.subscribe(["coinbase.trades"])
+    consumer.subscribe([KAFKA_TOPIC])
     
     while True:
         record = consumer.poll(timeout=1.0)
@@ -62,7 +64,7 @@ try:
         consumer.commit(message=record, asynchronous=False)
         
         print(
-            f"processed offset = {record.offset()}"
+            f"processed offset = {record.offset()} "
             f"trade_id = {trade['trade_id']}",
             flush=True,
         )

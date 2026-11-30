@@ -7,8 +7,13 @@ from confluent_kafka.admin import AdminClient, OffsetSpec
 
 from trade_metrics import calculate_volume_by_minute
 
-TOPIC = "coinbase.trades"
-STORAGE_GROUP = "trades-storage"
+from config import (
+    DATABASE_PATH,
+    KAFKA_BOOTSTRAP_SERVERS,
+    KAFKA_TOPIC,
+    PRODUCT_ID,
+    STORAGE_GROUP,
+)
 
 st.title("Coinbase Trade Dashboard")
 
@@ -16,7 +21,7 @@ st.title("Coinbase Trade Dashboard")
 @st.cache_resource
 def get_kafka_admin():
     return AdminClient({
-        "bootstrap.servers": "localhost:9092",
+        "bootstrap.servers": KAFKA_BOOTSTRAP_SERVERS,
         "broker.address.family": "v4",
     })
 
@@ -24,13 +29,13 @@ def get_kafka_admin():
 def get_consumer_lag():
     admin = get_kafka_admin()
     metadata = admin.list_topics(timeout=2)
-    topic = metadata.topics.get(TOPIC)
+    topic = metadata.topics.get(KAFKA_TOPIC)
     if topic is None:
-        raise ValueError(f"Topic {TOPIC} is unavailable.")
+        raise ValueError(f"Topic {KAFKA_TOPIC} is unavailable.")
     if topic.error is not None:
         raise KafkaException(topic.error)
 
-    partitions = [TopicPartition(TOPIC, number) for number in topic.partitions]
+    partitions = [TopicPartition(KAFKA_TOPIC, number) for number in topic.partitions]
     group = ConsumerGroupTopicPartitions(STORAGE_GROUP, partitions)
     committed = admin.list_consumer_group_offsets(
         [group], request_timeout=2
@@ -59,7 +64,7 @@ def get_consumer_lag():
 
 @st.fragment(run_every="2s")
 def show_metrics():
-    database = sqlite3.connect("trades.db")
+    database = sqlite3.connect(DATABASE_PATH)
 
     try:
         count, latest_time = database.execute(
@@ -68,7 +73,7 @@ def show_metrics():
             FROM trades
             WHERE product_id = ?
             """,
-            ("BTC-USD",),
+            (PRODUCT_ID,),
         ).fetchone()
         rows = database.execute(
             """
@@ -76,7 +81,7 @@ def show_metrics():
             FROM trades
             WHERE product_id = ?
             """,
-            ("BTC-USD",),
+            (PRODUCT_ID,),
         ).fetchall()
     finally:
         database.close()
@@ -87,7 +92,7 @@ def show_metrics():
         age = max(0, (datetime.now(timezone.utc) - trade_time).total_seconds())
 
     count_column, age_column, lag_column = st.columns(3)
-    count_column.metric("Unique BTC-USD trades stored", count)
+    count_column.metric(f"Unique {PRODUCT_ID} trades stored", count)
     age_column.metric(
         "Latest trade age", "—" if age is None else f"{age:,.0f} s",
         help="Time since the latest stored trade occurred. This can grow even when Kafka lag is zero.",
@@ -101,7 +106,7 @@ def show_metrics():
     else:
         lag_column.metric(
             "Consumer lag", lag,
-            help=f"Log-end offset minus committed offset, summed across {TOPIC} partitions for {STORAGE_GROUP}.",
+            help=f"Log-end offset minus committed offset, summed across {KAFKA_TOPIC} partitions for {STORAGE_GROUP}.",
         )
 
     st.write("Latest captured trade time (UTC)", latest_time or "No trades stored yet")
@@ -110,15 +115,15 @@ def show_metrics():
     volumes = calculate_volume_by_minute(rows)
     recent_minutes = sorted(volumes.items())[-20:]
 
-    st.subheader("Captured BTC volume per minute")
+    st.subheader(f"Captured {PRODUCT_ID} base-asset volume per minute")
     st.caption("Latest 20 minutes with captured trades. Times are UTC. Collection gaps may occur between points.")
 
     if recent_minutes:
         chart_data = {
             "Minute": [minute.isoformat() for minute, volume in recent_minutes],
-            "BTC": [float(volume) for minute, volume in recent_minutes],
+            "Volume": [float(volume) for minute, volume in recent_minutes],
         }
-        st.line_chart(chart_data, x="Minute", y="BTC")
+        st.line_chart(chart_data, x="Minute", y="Volume")
 
 
 show_metrics()

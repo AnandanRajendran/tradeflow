@@ -2,6 +2,8 @@ import sqlite3
 from datetime import datetime
 from decimal import Decimal
 
+from config import DATABASE_PATH, PRODUCT_ID
+
 def calculate_volume_by_minute(rows):
     volume_by_minute = {}
 
@@ -18,7 +20,7 @@ def calculate_volume_by_minute(rows):
     return volume_by_minute
 
 if __name__ == "__main__":
-    database = sqlite3.connect("trades.db")
+    database = sqlite3.connect(DATABASE_PATH)
 
     try:
         rows = database.execute(
@@ -27,7 +29,7 @@ if __name__ == "__main__":
             FROM trades
             WHERE product_id = ?
             """,
-            ("BTC-USD",),
+            (PRODUCT_ID,),
         ).fetchall()
     
     finally:
