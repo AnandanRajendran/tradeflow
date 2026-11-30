@@ -1,17 +1,49 @@
 # Coinbase market data pipeline
 
-A real-time trade pipeline built with Python, Apache Kafka, SQLite, and Streamlit. It ingests public Coinbase trades, stores unique trades, and displays event-time volume, trade freshness, and consumer lag.
+A real-time trade pipeline built with Python, Apache Kafka, PostgreSQL, and Streamlit. It ingests public Coinbase trades, stores unique trades, and displays event-time volume, trade freshness, and consumer lag.
 
 ```mermaid
 flowchart LR
     Coinbase[Coinbase WebSocket] --> Producer[Python producer]
     Producer --> Outbox[(Producer SQLite outbox)]
     Outbox --> Kafka[Kafka topic]
+    Outbox -->|Local health and coverage| Dashboard
     Kafka --> Consumer[Storage consumer]
-    Consumer --> SQLite[(SQLite)]
-    SQLite --> Dashboard[Streamlit dashboard]
+    Consumer --> Storage[(PostgreSQL)]
+    Storage --> API[Read API]
+    API --> Dashboard[Streamlit dashboard]
     Kafka -->|Group offsets and log ends| Dashboard
 ```
+
+## Reproduce the demo
+
+[Watch the recorded walkthrough](docs/tradeflow-walkthrough.mp4). It follows the dashboard as the consumer pauses, catches up, and replays the same Kafka log.
+
+With Docker running and the Python dependencies installed, run:
+
+```bash
+python run_demo.py --watch
+```
+
+Open the printed Streamlit URL. Use Enter in the terminal to advance through four stages. The runner starts an isolated Compose project with temporary Kafka and PostgreSQL volumes and a local WebSocket fixture. The fixture uses repeatable trade IDs, prices, and sizes with timestamps anchored to the run's UTC start. The runner removes its resources when finished.
+
+1. Let the first 100 trades reach PostgreSQL and confirm that lag is zero.
+2. Stop the storage consumer and send the remaining 900 trades. PostgreSQL stays at 100 trades while Kafka lag rises to 900.
+3. Restart the consumer on the original group. Verify zero lag, 1,000 unique trades, and exact OHLCV values from the HTTP API.
+4. Replay the Kafka log with a fresh consumer group. Check that PostgreSQL totals and all returned candles stay identical.
+
+Run `python run_demo.py --trades 1000` for the same verification without the dashboard prompts. The workflow runs a 300-trade version in CI. To run the WebSocket fixture by itself, use `python demo_feed.py --port 8765` and point the producer at `COINBASE_WS_URL=ws://127.0.0.1:8765`. Use a separate Kafka topic and storage database for synthetic data.
+
+### Local benchmark
+
+One 1,000-trade run on Apple silicon with Docker Desktop, a single Kafka partition, and one PostgreSQL transaction and Kafka commit per record:
+
+| Operation | Kafka records | Time | Rate |
+| --- | ---: | ---: | ---: |
+| Catch up after pause | 900 | 6.80 s | 132 records/s |
+| Replay from earliest retained offset | 1,000 | 7.41 s | 135 records/s |
+
+Timings begin at consumer process startup and end when the runner observes the expected committed offset. They include group setup and polling. Replay exercises inserts that hit the unique trade key. These figures describe this run.
 
 ## Run locally
 
@@ -26,17 +58,18 @@ python -m pip install -r requirements.txt
 cp .env.example .env
 ```
 
-The example configuration selects the Compose broker at `localhost:19092`. Start it and create the trade topic.
+The example selects the Compose broker at `localhost:19092` and PostgreSQL storage. Start both services, create the trade topic, and apply the database migrations.
 
 ```bash
-docker compose up -d --wait broker
+docker compose up -d --wait broker postgres
 docker compose run --rm init-topic
+docker compose run --rm migrate-postgres
 ```
 
-Open three terminals in the repository directory. Activate `.venv` in each terminal, then run one application per terminal in this order.
+Open four terminals in the repository directory. Activate `.venv` in each terminal, then run one application per terminal in this order.
 
 ```bash
-# Terminal 1 creates the SQLite table and starts storing trades.
+# Terminal 1 starts storing trades.
 python trade_consumer.py
 ```
 
@@ -46,17 +79,22 @@ python coinbase_feed.py
 ```
 
 ```bash
-# Terminal 3 starts the dashboard.
+# Terminal 3 serves the PostgreSQL read API.
+python -m uvicorn trade_api:app --host 127.0.0.1 --port 8000
+```
+
+```bash
+# Terminal 4 starts the dashboard.
 python -m streamlit run dashboard.py
 ```
 
-Open the local URL printed by Streamlit, typically `http://localhost:8501`. The dashboard refreshes every two seconds. To print minute volumes in the terminal, run `python trade_metrics.py`.
+Open the local URL printed by Streamlit, typically `http://localhost:8501`. The Live dashboard refreshes every two seconds. Historical lets you select a UTC start time and a range up to 24 hours. To print minute volumes in the terminal, run `python trade_metrics.py`.
 
 ### Continue using an existing broker
 
 The original `kafka-trades` container uses port `9092`. With no `.env` file, Python defaults to `localhost:9092`. To explicitly select it, set `KAFKA_BOOTSTRAP_SERVERS=localhost:9092` in `.env`.
 
-The Compose broker has its own topic logs and group offsets in a named volume. Selecting port `19092` starts a separate Kafka history. Historical trades already in `trades.db` remain in the dashboard, and repeated trades are deduplicated. Earlier Kafka records and consumer positions belong to the original broker. The initialization command creates the configured topic on the Compose broker.
+The Compose broker has its own topic logs and group offsets in a named volume. Selecting port `19092` starts a separate Kafka history. Import existing SQLite trades before selecting PostgreSQL if you want to preserve the dashboard's history. Earlier Kafka records and consumer positions belong to the original broker. The initialization command creates the configured topic on the Compose broker.
 
 ### Configuration
 
@@ -67,13 +105,42 @@ All Python components load `.env` from the repository directory through `config.
 | `KAFKA_BOOTSTRAP_SERVERS` | `localhost:9092` | Broker addresses reachable from the host |
 | `KAFKA_PORT` | Compose uses `19092` | Host port exposed by the Compose broker |
 | `KAFKA_TOPIC` | `coinbase.trades` | Trade topic used by all components |
-| `KAFKA_STORAGE_GROUP` | `trades-storage` | Storage consumer group monitored by the dashboard |
+| `TRADE_STORAGE` | `sqlite` | Set to `postgres` for PostgreSQL consumer and dashboard storage |
+| `KAFKA_STORAGE_GROUP` | `trades-storage-postgres` for PostgreSQL, `trades-storage` for SQLite | Storage consumer group monitored by the dashboard |
 | `COINBASE_PRODUCT_ID` | `BTC-USD` | Coinbase market to ingest and display |
 | `COINBASE_WS_URL` | Coinbase public Advanced Trade WebSocket | Live feed endpoint |
+| `TRADE_API_URL` | `http://127.0.0.1:8000` | Read API address used by the PostgreSQL dashboard |
 | `SQLITE_PATH` | `trades.db` | Database path, relative to the repository or absolute |
 | `PRODUCER_OUTBOX_PATH` | `producer-outbox.db` | Pending delivery and invalid-event storage |
 
-When using Compose, keep `KAFKA_BOOTSTRAP_SERVERS` aligned with `KAFKA_PORT`. Custom storage directories must already exist. The consumer must initialize a new database before the dashboard starts. Local `.env` and database files are excluded from Git.
+When using Compose, keep `KAFKA_BOOTSTRAP_SERVERS` aligned with `KAFKA_PORT`. Custom storage directories must already exist. Apply migrations before starting PostgreSQL readers or writers. In SQLite mode, start the consumer first so it creates the table. Local `.env` and database files are excluded from Git.
+
+## PostgreSQL schema setup
+
+Start the local PostgreSQL service and apply the versioned SQL migrations.
+
+```bash
+docker compose up -d --wait postgres
+docker compose run --rm migrate-postgres
+docker compose exec postgres psql -U tradeflow -d tradeflow -c 'SELECT version FROM schema_migrations;'
+```
+
+Substitute your configured database user and name if you changed them. Compose binds PostgreSQL to `127.0.0.1:15432` by default. Set `POSTGRES_PORT`, `POSTGRES_DB`, `POSTGRES_USER`, or `POSTGRES_PASSWORD` in `.env` to customize local development. The user, database, and password initialize a fresh volume. Data persists in the `postgres-data` named volume.
+
+Migration `001_create_trades.sql` creates the `trades` table with exact decimal prices and sizes, a time-zone-aware event timestamp, a product/time index, and a primary key on `(product_id, trade_id)`. `migrations/apply.sql` applies migrations in order and records each completed version. You can rerun it after a restart. For a new schema change, add a numbered SQL file and register it in the runner.
+
+### Import historical trades
+
+With the virtual environment active and the PostgreSQL schema applied, run:
+
+```bash
+python -m pip install -r requirements.txt
+python import_sqlite_trades.py
+```
+
+The importer reads a snapshot of the configured `SQLITE_PATH` in read-only mode. Stop the SQLite storage consumer first if you want the snapshot to include its final writes. The importer connects to PostgreSQL on loopback using the same `POSTGRES_*` settings as Compose.
+
+The import inserts missing trades in one transaction and checks every source row against the stored price, size, and trade timestamp. A conflicting payload rolls back the import. Running it again on the same snapshot should report zero new rows. After the import, set `TRADE_STORAGE=postgres` and restart the consumer, start the read API, and restart the dashboard. The default PostgreSQL group, `trades-storage-postgres`, starts with the earliest retained Kafka record on first use. This lets it catch trades that were absent from the snapshot. Existing trade keys are deduplicated. If you previously set `KAFKA_STORAGE_GROUP`, remove that override or select a fresh group for the new database. A group's committed offset refers to progress on its original storage target.
 
 ## Ingestion recovery
 
@@ -98,11 +165,41 @@ Use your configured outbox path if different. Quarantined records remain availab
 
 ## Data and processing
 
-The producer publishes one JSON record per trade, keyed by `product_id`. The consumer uses `(product_id, trade_id)` as the database primary key and commits its SQLite transaction before committing its Kafka offset. A crash between those commits can replay the record, and the unique constraint makes that repeated insert safe.
+The producer publishes one JSON record per trade, keyed by `product_id`. The consumer uses `(product_id, trade_id)` as the database primary key and commits its database transaction before committing its Kafka offset. A crash between those commits can replay the record, and the unique constraint makes that repeated insert safe.
 
-Trade prices and sizes are stored as text to preserve their decimal representation. Minute volume uses Python `Decimal` and the trade's UTC event timestamp. Conversion to floating point occurs when preparing chart values. The chart displays the latest 20 minutes containing captured trades. Collection gaps can occur between points.
+PostgreSQL stores prices and sizes as exact numerics and sums volumes in UTC minute buckets. SQLite stores decimal values as text and aggregates with Python `Decimal`. Conversion to floating point occurs when preparing chart values. The PostgreSQL dashboard charts candles and volume within the selected range. The SQLite dashboard shows the latest 20 minutes containing captured trades. Collection gaps can occur between points.
 
 Consumer lag is the sum of log-end offset minus committed offset across the topic's partitions. Trade age measures time since the latest stored trade occurred. A disconnected producer can leave lag at zero while trade age increases. A Kafka monitoring failure displays an unavailable lag value.
+
+### One-minute OHLCV candles
+
+Print open, high, low, close, and base-asset volume for the configured product from PostgreSQL.
+
+```bash
+TRADE_STORAGE=postgres python trade_metrics.py --candles
+```
+
+Each candle starts on a UTC minute boundary and includes trades up to the next boundary. Open and close are the first and last prices ordered by Coinbase trade timestamp. Trades with identical timestamps use trade ID in bytewise lexical order as a deterministic tie-breaker. The high and low are the maximum and minimum trade prices, and volume sums the stored sizes as exact decimals.
+
+Candles are computed from the stored trades when queried. A late trade can revise an earlier minute, and duplicate trade IDs for the same product contribute only once. Minutes with no captured trades are omitted. The current minute can change as trades arrive.
+
+### Read API
+
+| Endpoint | Response |
+| --- | --- |
+| `GET /api/candles` | OHLCV candles in chronological order, the count of trades in range, and the latest captured trade timestamp for the product |
+| `GET /api/trades` | Newest trades first, with optional `limit` from 1 to 1,000 (default 100) |
+
+Both endpoints accept `product_id` and a half-open range `[start, end)` up to 24 hours. Use ISO 8601 timestamps with a timezone. Candle bounds must be whole minutes. With no bounds, the API returns the rolling hour through the current UTC minute. Monetary values and sizes are JSON strings to preserve decimal precision. The API defaults to the configured Coinbase product.
+
+```bash
+curl -G http://127.0.0.1:8000/api/candles \
+  --data-urlencode 'product_id=BTC-USD' \
+  --data-urlencode 'start=2026-11-30T11:00:00Z' \
+  --data-urlencode 'end=2026-11-30T12:00:00Z'
+```
+
+The local API binds to loopback in the startup command. The SQLite dashboard can run directly against its SQLite database.
 
 ## Automated checks
 
@@ -116,19 +213,46 @@ The suite exercises exact decimal aggregation with out-of-order event times, dup
 
 `.github/workflows/ci.yml` installs the pinned dependencies, checks their compatibility, and runs these tests on Python 3.14 on an Ubuntu runner for each push and pull request. Inspect the **Python checks** workflow in the repository's Actions tab after pushing. Hosted workflow execution is verified by its GitHub run result.
 
-Broker outages, Coinbase disconnects, and end-to-end catch-up remain covered by the manual recovery checks below. Automated broker integration checks are a future milestone.
+To verify candle behavior against a migrated PostgreSQL instance, run:
+
+```bash
+TRADEFLOW_TEST_POSTGRES=1 python -m unittest discover -s tests -p test_trade_candles.py -v
+```
+
+The PostgreSQL test stores shuffled trades, a replay, and late arrivals in a temporary table scoped to its connection.
+
+The CI workflow also runs the deterministic demo against real Kafka and PostgreSQL, checking catch-up, exact HTTP candles, and duplicate replay. Broker outages and Coinbase disconnects can be exercised using the recovery checks below.
 
 ## Recovery checks
 
+The dashboard reads producer health from the local outbox, so run the producer and dashboard with the same `PRODUCER_OUTBOX_PATH`, broker, topic, and product settings. Keep one producer per destination in that outbox. **Outbox pending** counts trades awaiting Kafka acknowledgement for that destination. **Rejected events** counts all quarantined records in the file.
+
+The producer records observed feed interruptions and closes them when it receives trades or heartbeats again. The dashboard shows up to ten recorded intervals overlapping the selected chart range. Treat them as periods of uncertain coverage. The last observed frame is checkpointed at most once every five seconds. If the producer exits abruptly, the dashboard marks the connection stale after 35 seconds, and the next startup opens an interruption from the last recorded frame.
+
+| Failure | What the dashboard shows |
+| --- | --- |
+| Coinbase connection drops | The feed shows **Reconnecting** and an open coverage gap. Kafka progress remains available while the broker is reachable. |
+| Kafka broker stops | Kafka progress becomes unavailable. If Coinbase is still sending trades, **Outbox pending** grows while the feed continues receiving. |
+| Storage consumer stops | Kafka shows zero active consumers. If trades are still arriving, lag grows and the dashboard reports unread trades. |
+
+### Broker outage
+
+With the Compose broker and all application processes running, stop just Kafka and let the outbox collect trades. Restart Kafka and verify that the pending count drains and the storage group catches up.
+
+```bash
+docker compose stop broker
+docker compose up -d --wait broker
+```
+
 ### Consumer pause
 
-Keep the producer and dashboard running. Stop the storage consumer with Ctrl+C for 30 seconds. The dashboard's stored trade count should pause and consumer lag should increase. Restart the consumer and verify that it catches up, lag reaches zero, and delayed trades update their original minute buckets.
+Keep the producer and dashboard running. Stop the storage consumer with Ctrl+C for 30 seconds. The latest stored trade timestamp should pause, active consumers should drop to zero, and consumer lag should increase. Restart the consumer and verify that it catches up, lag reaches zero, and delayed trades update their original minute buckets.
 
 For the Compose broker, inspect the group from the terminal.
 
 ```bash
 docker compose exec broker /opt/kafka/bin/kafka-consumer-groups.sh \
-  --bootstrap-server broker:29092 --describe --group trades-storage
+  --bootstrap-server broker:29092 --describe --group trades-storage-postgres
 ```
 
 Use the group configured in `.env` if you changed its name.
@@ -138,10 +262,10 @@ Use the group configured in `.env` if you changed its name.
 Stop the producer and consumer and record the database row count. Temporarily set `KAFKA_STORAGE_GROUP` to a previously unused name and start the consumer. Let it replay the retained records, then stop it. If the database already contained all those trades, its row count should stay the same. Restore the original group before continuing.
 
 ```bash
-sqlite3 trades.db "SELECT COUNT(*) FROM trades;"
+docker compose exec postgres psql -U tradeflow -d tradeflow -c 'SELECT COUNT(*) FROM trades;'
 ```
 
-Use your configured database path if different.
+Use your configured PostgreSQL credentials if different. In SQLite mode, run `sqlite3 trades.db 'SELECT COUNT(*) FROM trades;'` against the configured database path.
 
 ### Broker persistence
 
@@ -162,9 +286,8 @@ Use your configured topic if different. Ordinary `docker compose down` preserves
 
 - Coinbase disconnects may leave gaps. Automatic reconnection resumes ingestion, and backfill is pending.
 - Trades committed to the producer outbox are retried until acknowledged. Outbox storage and quarantined events currently have no automatic disk quota or cleanup policy.
-- The consumer commits each trade individually, and the dashboard scans stored trades on refresh. Throughput optimization and measured benchmarks are pending.
+- The consumer commits each trade individually. PostgreSQL aggregates over the selected window on each live refresh. The local benchmark above records current throughput.
 - The Compose setup uses one broker and one replica, with local plaintext listeners. Its named volume supports container recreation. Host or volume loss requires backups or additional replicas.
-- SQLite provides local persistent storage. PostgreSQL, migrations, OHLCV processing, and automated broker integration checks are planned milestones.
 
 ## Dependencies
 

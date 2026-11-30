@@ -50,5 +50,38 @@ services:
       - --replication-factor
       - "1"
 
+  postgres:
+    image: postgres:16-alpine
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-15432}:5432"
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-tradeflow}
+      POSTGRES_USER: ${POSTGRES_USER:-tradeflow}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-tradeflow-local}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -h 127.0.0.1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  migrate-postgres:
+    image: postgres:16-alpine
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PGHOST: postgres
+      PGDATABASE: ${POSTGRES_DB:-tradeflow}
+      PGUSER: ${POSTGRES_USER:-tradeflow}
+      PGPASSWORD: ${POSTGRES_PASSWORD:-tradeflow-local}
+    volumes:
+      - ./migrations:/migrations:ro
+    entrypoint: ["psql", "-X", "--set", "ON_ERROR_STOP=1", "--file", "/migrations/apply.sql"]
+
 volumes:
   kafka-data:
+  postgres-data:

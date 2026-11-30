@@ -19,6 +19,8 @@ from config import (
     PRODUCT_ID,
 )
 
+from feed_health import FeedHealth
+
 logger = logging.getLogger(__name__)
 IDLE_TIMEOUT_SECONDS = 30
 MAX_RECONNECT_DELAY_SECONDS = 30
@@ -77,6 +79,8 @@ class TradeOutbox:
             );
         """)
 
+        self.feed_health = FeedHealth(database)
+
     def enqueue(self, trade):
         with self.database:
             self.database.execute(
@@ -132,25 +136,28 @@ class TradeOutbox:
                 break
 
 
-def handle_message(raw_message, outbox):
+def handle_message(raw_message, outbox) -> bool:
+    """Process the message and report whether it confirms feed activity."""
     try:
         message = json.loads(raw_message)
     except (json.JSONDecodeError, UnicodeDecodeError) as error:
         outbox.reject(str(raw_message), str(error))
-        return
+        return False
 
     if not isinstance(message, dict):
         outbox.reject(message, "Feed message must be a JSON object.")
-        return
+        return False
     if message.get("type") == "error":
         raise RuntimeError(f"Coinbase rejected the subscription: {message}")
+    if message.get("channel") == "heartbeats":
+        return True
     if message.get("channel") != "market_trades":
-        return
+        return False
 
     events = message.get("events")
     if not isinstance(events, list):
         outbox.reject(message, "Trade message requires an events list.")
-        return
+        return False
     for event in events:
         if not isinstance(event, dict) or not isinstance(event.get("trades"), list):
             outbox.reject(event, "Trade event requires a trades list.")
@@ -162,6 +169,7 @@ def handle_message(raw_message, outbox):
                 outbox.reject(trade, str(error))
                 continue
             outbox.enqueue(validated)
+    return True
 
 
 def wait_before_retry(producer, outbox, delay):
@@ -174,6 +182,7 @@ def wait_before_retry(producer, outbox, delay):
 
 def run_feed(producer, outbox):
     retry_delay = 1
+    outbox.feed_health.unavailable("Connecting")
     while True:
         try:
             outbox.send_pending(producer)
@@ -200,13 +209,15 @@ def run_feed(producer, outbox):
                         continue
 
                     last_message_at = time.monotonic()
-                    handle_message(raw_message, outbox)
+                    if handle_message(raw_message, outbox):
+                        outbox.feed_health.record_frame()
                     if last_message_at - connected_at >= 30:
                         retry_delay = 1
 
         except (ConnectionClosed, OSError, InvalidStatus) as error:
             if isinstance(error, InvalidStatus) and error.response.status_code not in {429, 500, 502, 503, 504}:
                 raise
+            outbox.feed_health.unavailable("Reconnecting")
             delay = random.uniform(retry_delay / 2, retry_delay)
             logger.warning("Feed interrupted: %s. Reconnecting in %.1fs.", error, delay)
             wait_before_retry(producer, outbox, delay)
@@ -229,7 +240,10 @@ def main():
         except KeyboardInterrupt:
             logger.info("Stopping producer.")
         finally:
-            queued = producer.flush(timeout=20)
+            try:
+                outbox.feed_health.unavailable("Stopped")
+            finally:
+                queued = producer.flush(timeout=20)
             logger.info("Shutdown complete; queued=%s durable_pending=%s", queued, outbox.pending_count())
 
 

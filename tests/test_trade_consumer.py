@@ -117,9 +117,14 @@ class ConsumerImportTests(unittest.TestCase):
         result = subprocess.run(
             [sys.executable, "-c", """
 from unittest.mock import patch
-with patch('sqlite3.connect') as database, patch('confluent_kafka.Consumer') as consumer:
+with (
+    patch('sqlite3.connect') as database,
+    patch('psycopg.connect') as postgres,
+    patch('confluent_kafka.Consumer') as consumer,
+):
     import trade_consumer
     database.assert_not_called()
+    postgres.assert_not_called()
     consumer.assert_not_called()
 """],
             cwd=project_dir,
@@ -149,6 +154,7 @@ class ConsumerMainTests(unittest.TestCase):
             database_path = Path(directory) / "trades.db"
             with (
                 patch.object(trade_consumer, "DATABASE_PATH", database_path),
+                patch.object(trade_consumer, "TRADE_STORAGE", "sqlite"),
                 patch.object(trade_consumer, "Consumer", return_value=consumer),
                 patch("builtins.print"),
             ):

@@ -25,3 +25,5 @@ jobs:
         run: python -m pip check
       - name: Run tests
         run: python -m unittest discover -s tests -v
+      - name: Verify Kafka-to-PostgreSQL recovery and replay
+        run: python run_demo.py --trades 300

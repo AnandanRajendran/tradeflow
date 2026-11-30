@@ -4,7 +4,15 @@ from contextlib import closing
 
 from confluent_kafka import Consumer, KafkaException
 
-from config import DATABASE_PATH, KAFKA_BOOTSTRAP_SERVERS, KAFKA_TOPIC, STORAGE_GROUP
+from config import DATABASE_PATH, KAFKA_BOOTSTRAP_SERVERS, KAFKA_TOPIC, STORAGE_GROUP, TRADE_STORAGE
+from trade_storage import connect_postgres
+
+INSERT_TRADE = """
+    INSERT INTO trades (product_id, trade_id, price, size, traded_at)
+    VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT (product_id, trade_id) DO NOTHING
+"""
+INSERT_POSTGRES_TRADE = INSERT_TRADE.replace("?", "%s")
 
 
 def initialize_database(database):
@@ -22,18 +30,14 @@ def initialize_database(database):
     database.commit()
 
 
-def process_record(database, consumer, record):
+def process_record(database, consumer, record, *, postgres=False):
     """Persist a trade before committing Kafka progress; replayed inserts are safe."""
     trade = json.loads(record.value())
 
-    with database:
+    transaction = database.transaction() if postgres else database
+    with transaction:
         database.execute(
-            """
-            INSERT INTO trades (
-                product_id, trade_id, price, size, traded_at
-            ) VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(product_id, trade_id) DO NOTHING
-            """,
+            INSERT_POSTGRES_TRADE if postgres else INSERT_TRADE,
             (
                 trade["product_id"],
                 trade["trade_id"],
@@ -48,8 +52,11 @@ def process_record(database, consumer, record):
 
 
 def main():
-    with closing(sqlite3.connect(DATABASE_PATH)) as database:
-        initialize_database(database)
+    postgres = TRADE_STORAGE == "postgres"
+    connection = connect_postgres() if postgres else sqlite3.connect(DATABASE_PATH)
+    with closing(connection) as database:
+        if not postgres:
+            initialize_database(database)
 
         consumer = Consumer({
             "bootstrap.servers": KAFKA_BOOTSTRAP_SERVERS,
@@ -71,7 +78,7 @@ def main():
                 if record.error():
                     raise KafkaException(record.error())
 
-                trade = process_record(database, consumer, record)
+                trade = process_record(database, consumer, record, postgres=postgres)
                 print(
                     f"processed offset = {record.offset()} "
                     f"trade_id = {trade['trade_id']}",
