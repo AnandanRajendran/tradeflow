@@ -81,6 +81,20 @@ Trade prices and sizes are stored as text to preserve their decimal representati
 
 Consumer lag is the sum of log-end offset minus committed offset across the topic's partitions. Trade age measures time since the latest stored trade occurred. A disconnected producer can leave lag at zero while trade age increases. A Kafka monitoring failure displays an unavailable lag value.
 
+## Automated checks
+
+Run the tests from the repository directory with the virtual environment active.
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+The suite exercises exact decimal aggregation with out-of-order event times, duplicate inserts, transaction visibility before Kafka commits, database insert and commit failures, and replay after a Kafka commit failure. Storage tests use temporary SQLite databases and a mocked Kafka consumer. A separate entry-point check covers polling, storage, and cleanup, and an import check verifies that importing the consumer opens no connections.
+
+`.github/workflows/ci.yml` installs the pinned dependencies, checks their compatibility, and runs these tests on Python 3.14 on an Ubuntu runner for each push and pull request. Inspect the **Python checks** workflow in the repository's Actions tab after pushing. Hosted workflow execution is verified by its GitHub run result.
+
+Broker outages, Coinbase disconnects, and end-to-end catch-up remain covered by the manual recovery checks below. Automated broker integration checks are a future milestone.
+
 ## Recovery checks
 
 ### Consumer pause
@@ -127,7 +141,7 @@ Use your configured topic if different. Ordinary `docker compose down` preserves
 - Delivery failures are logged. Durable recovery of failed producer records is pending.
 - The consumer commits each trade individually, and the dashboard scans stored trades on refresh. Throughput optimization and measured benchmarks are pending.
 - The Compose setup uses one broker and one replica, with local plaintext listeners. Its named volume supports container recreation. Host or volume loss requires backups or additional replicas.
-- SQLite provides local persistent storage. PostgreSQL, migrations, OHLCV processing, automated failure checks, and CI are planned milestones.
+- SQLite provides local persistent storage. PostgreSQL, migrations, OHLCV processing, and automated broker integration checks are planned milestones.
 
 ## Dependencies
 
