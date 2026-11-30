@@ -5,7 +5,8 @@ A real-time trade pipeline built with Python, Apache Kafka, SQLite, and Streamli
 ```mermaid
 flowchart LR
     Coinbase[Coinbase WebSocket] --> Producer[Python producer]
-    Producer --> Kafka[Kafka topic]
+    Producer --> Outbox[(Producer SQLite outbox)]
+    Outbox --> Kafka[Kafka topic]
     Kafka --> Consumer[Storage consumer]
     Consumer --> SQLite[(SQLite)]
     SQLite --> Dashboard[Streamlit dashboard]
@@ -70,8 +71,30 @@ All Python components load `.env` from the repository directory through `config.
 | `COINBASE_PRODUCT_ID` | `BTC-USD` | Coinbase market to ingest and display |
 | `COINBASE_WS_URL` | Coinbase public Advanced Trade WebSocket | Live feed endpoint |
 | `SQLITE_PATH` | `trades.db` | Database path, relative to the repository or absolute |
+| `PRODUCER_OUTBOX_PATH` | `producer-outbox.db` | Pending delivery and invalid-event storage |
 
-When using Compose, keep `KAFKA_BOOTSTRAP_SERVERS` aligned with `KAFKA_PORT`. A custom database directory must already exist. The consumer must initialize a new database before the dashboard starts. Local `.env` and database files are excluded from Git.
+When using Compose, keep `KAFKA_BOOTSTRAP_SERVERS` aligned with `KAFKA_PORT`. Custom storage directories must already exist. The consumer must initialize a new database before the dashboard starts. Local `.env` and database files are excluded from Git.
+
+## Ingestion recovery
+
+The producer subscribes to both `market_trades` and `heartbeats`. If the stream sends no messages for 30 seconds, it reconnects. Network failures and temporary HTTP errors use exponential backoff with jitter, starting at 0.5–1 second and capped at 30 seconds. The delay resets after a connection has remained active for 30 seconds. A permanent subscription or HTTP error stops the process for inspection.
+
+Each valid trade is committed to a local SQLite outbox before it is queued for Kafka. A successful delivery callback removes that outbox row. A failed delivery or a full Kafka client queue leaves the trade on disk for retry. On restart, the producer resends pending rows. Pending rows retain their topic and broker-address configuration, so selecting another broker preserves those rows for the original destination. Restore the original broker configuration to drain its pending rows. The configured address string identifies the destination; reusing that address for a different cluster requires an explicit data migration.
+
+Producer idempotence reduces duplicate delivery during a producer session. Replaying an outbox after a crash can still duplicate Kafka records, including when Kafka accepted a trade before the acknowledgement reached the producer. The storage consumer's unique trade constraint handles these duplicates.
+
+Validation requires nonempty identifiers, the selected product, finite positive decimal price and size strings, and a timezone-aware trade timestamp. Timestamps are normalized to UTC. Invalid JSON, malformed trade batches, and invalid trades are saved with their rejection reason in the outbox's `rejected_events` table. Valid neighbors in the same batch continue through the pipeline.
+
+The producer logs connection status and errors, with per-trade acknowledgements at debug level. Ctrl+C attempts to flush the Kafka client queue for up to 20 seconds and reports both queued and durable pending counts. Durable pending trades can remain after a clean shutdown and are retried on the next start.
+
+Inspect the default outbox while diagnosing an outage.
+
+```bash
+sqlite3 producer-outbox.db "SELECT bootstrap_servers, topic, COUNT(*) FROM pending_trades GROUP BY bootstrap_servers, topic;"
+sqlite3 producer-outbox.db "SELECT id, rejected_at, reason FROM rejected_events ORDER BY id DESC LIMIT 10;"
+```
+
+Use your configured outbox path if different. Quarantined records remain available for inspection, and their cleanup policy is a future improvement. Monitor available disk space because a prolonged outage or rejected-data stream can grow this file. Durability begins when the outbox transaction commits. Trades missed during an upstream disconnect or before that commit require source backfill. Host or disk loss also requires recovery from another copy.
 
 ## Data and processing
 
@@ -89,7 +112,7 @@ Run the tests from the repository directory with the virtual environment active.
 python -m unittest discover -s tests -v
 ```
 
-The suite exercises exact decimal aggregation with out-of-order event times, duplicate inserts, transaction visibility before Kafka commits, database insert and commit failures, and replay after a Kafka commit failure. Storage tests use temporary SQLite databases and a mocked Kafka consumer. A separate entry-point check covers polling, storage, and cleanup, and an import check verifies that importing the consumer opens no connections.
+The suite exercises exact decimal aggregation with out-of-order event times, duplicate inserts, transaction visibility before Kafka commits, database insert and commit failures, and replay after a Kafka commit failure. Producer checks cover validation and quarantine, heartbeat subscription and inactivity detection, bounded reconnect backoff, durable outbox replay, broker destination isolation, delivery failures, and client queue backpressure. Storage tests use temporary SQLite databases and a mocked Kafka consumer. A separate entry-point check covers polling, storage, and cleanup, and import checks verify that importing the producer and consumer opens no connections.
 
 `.github/workflows/ci.yml` installs the pinned dependencies, checks their compatibility, and runs these tests on Python 3.14 on an Ubuntu runner for each push and pull request. Inspect the **Python checks** workflow in the repository's Actions tab after pushing. Hosted workflow execution is verified by its GitHub run result.
 
@@ -138,7 +161,7 @@ Use your configured topic if different. Ordinary `docker compose down` preserves
 ## Current reliability limits
 
 - Coinbase disconnects may leave gaps. Automatic reconnection resumes ingestion, and backfill is pending.
-- Delivery failures are logged. Durable recovery of failed producer records is pending.
+- Trades committed to the producer outbox are retried until acknowledged. Outbox storage and quarantined events currently have no automatic disk quota or cleanup policy.
 - The consumer commits each trade individually, and the dashboard scans stored trades on refresh. Throughput optimization and measured benchmarks are pending.
 - The Compose setup uses one broker and one replica, with local plaintext listeners. Its named volume supports container recreation. Host or volume loss requires backups or additional replicas.
 - SQLite provides local persistent storage. PostgreSQL, migrations, OHLCV processing, and automated broker integration checks are planned milestones.

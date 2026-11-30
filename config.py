@@ -17,6 +17,7 @@ COINBASE_WS_URL = os.getenv(
     "COINBASE_WS_URL", "wss://advanced-trade-ws.coinbase.com"
 ).strip()
 DATABASE_PATH = (PROJECT_DIR / Path(os.getenv("SQLITE_PATH", "trades.db")).expanduser()).resolve()
+OUTBOX_PATH = (PROJECT_DIR / Path(os.getenv("PRODUCER_OUTBOX_PATH", "producer-outbox.db")).expanduser()).resolve()
 
 if not all((KAFKA_BOOTSTRAP_SERVERS, KAFKA_TOPIC, STORAGE_GROUP, PRODUCT_ID, COINBASE_WS_URL)):
     raise ValueError("Broker, topic, storage group, product, and WebSocket settings must be nonempty.")
